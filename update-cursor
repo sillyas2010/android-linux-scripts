@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+#
+# update-cursor — update Cursor to the latest version and re-apply the
+# Android-proot fixes that every update undoes.
+#
+# What it does:
+#   1. Refreshes the apt package index and shows installed vs available
+#      version.
+#   2. Upgrades the cursor package from the official
+#      downloads.cursor.com repo.
+#   3. Re-runs fix-electron-apps  (the new package replaces the
+#      --no-sandbox wrapper with a fresh unfixed binary).
+#   4. Re-runs restore-dock-icons (Plank drops the dock icon when the
+#      .desktop launcher briefly disappears during unpack; the script
+#      also re-verifies the stable user copy).
+#
+# Usage:
+#   update-cursor            full update + fix chain
+#   update-cursor --check    only show installed vs available version
+#
+# If Cursor is running during the update it keeps running the old copy;
+# restart it afterwards to get the new version.
+
+set -o pipefail
+
+PKG=cursor
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  \033[32m[ok]\033[0m      %s\n' "$*"; }
+warn() { printf '  \033[33m[warn]\033[0m    %s\n' "$*"; }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+case "${1:-}" in
+    "")        ;;
+    --check)   CHECK_ONLY=1 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)         say "Usage: update-cursor [--check]"; exit 1 ;;
+esac
+
+installed=$(dpkg-query -W -f='${Version}' "$PKG" 2>/dev/null)
+if [ -z "$installed" ]; then
+    say "Package '$PKG' is not installed."
+    exit 1
+fi
+
+hdr "Refreshing package index..."
+if ! err=$(apt-get update -qq 2>&1); then
+    warn "apt-get update failed — using cached index"
+    [ -n "$err" ] && printf '  %s\n' "$err" | head -5
+fi
+
+candidate=$(LC_ALL=C apt-cache policy "$PKG" 2>/dev/null | awk '/Candidate:/{print $2}')
+
+hdr "Cursor versions"
+say "  installed:  $installed"
+say "  available:  ${candidate:-unknown}"
+
+if [ "${CHECK_ONLY:-0}" = "1" ]; then
+    if [ "$installed" = "$candidate" ]; then
+        ok "already up to date"
+    fi
+    exit 0
+fi
+
+if [ -n "$candidate" ] && [ "$installed" = "$candidate" ]; then
+    ok "already up to date — nothing to do (re-running fixes anyway for safety)"
+else
+    running=$(pgrep -f '/usr/share/cursor/cursor\.bin' || true)
+    [ -n "$running" ] && warn "Cursor is running (pid $running) — restart it after the update"
+
+    hdr "Upgrading $PKG..."
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade "$PKG"; then
+        warn "apt upgrade failed — see output above"
+        exit 1
+    fi
+    ok "upgraded: $(dpkg-query -W -f='${Version}' "$PKG")"
+fi
+
+hdr "Re-applying proot fixes..."
+fix-electron-apps || warn "fix-electron-apps returned an error"
+restore-dock-icons || warn "restore-dock-icons returned an error"
+
+hdr "Done"
+say "Launch Cursor from the sidebar or:  /usr/share/cursor/cursor"

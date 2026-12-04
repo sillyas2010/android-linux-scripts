@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+#
+# kill-port — free TCP port(s) by killing the process(es) listening on them.
+#
+# Usage:
+#   kill-port [options] [port ...]
+#
+#   ports          one or more TCP ports (default: 3000)
+#   -9, --kill     skip SIGTERM, send SIGKILL immediately
+#   -l, --list     only list matching processes, kill nothing
+#   -h, --help     show this help
+#
+# Examples:
+#   kill-port 3000
+#   kill-port 3000 3001 8080
+#   kill-port -l 5173        # preview what would be killed
+#
+# PID resolution (first method that returns a PID wins):
+#   1. lsof      — accurate, needs /proc/net
+#   2. fuser     — accurate, needs /proc/net
+#   3. ss        — accurate, needs netlink
+#   4. /proc scan — fallback for Android/proot hosts where /proc/net and
+#                   netlink are blocked: matches known dev-server processes
+#                   (next, next-server, vite, webpack, and node/bun/npm/...
+#                   wrappers running them) whose command line or default port
+#                   matches. Only dev-server binaries are ever matched by this
+#                   method, so unrelated processes cannot be killed.
+#
+# Exit codes: 0 = every requested port was freed (or already free)
+#             1 = at least one port stayed busy (process not identifiable/killed)
+#             2 = usage error
+
+set -u
+
+SCRIPT_NAME=${0##*/}
+
+usage() {
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' >&2
+}
+
+err() { echo "$SCRIPT_NAME: $*" >&2; }
+
+FORCE_KILL=0
+LIST_ONLY=0
+PORTS=()
+
+while (($#)); do
+    case $1 in
+        -9|--kill) FORCE_KILL=1 ;;
+        -l|--list) LIST_ONLY=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) err "unknown option: $1"; usage; exit 2 ;;
+        *)
+            [[ $1 =~ ^[0-9]+$ ]] && (( 1 <= $1 && $1 <= 65535 )) \
+                || { err "not a valid port: $1"; exit 2; }
+            PORTS+=("$1")
+            ;;
+    esac
+    shift
+done
+
+((${#PORTS[@]})) || { echo "$SCRIPT_NAME: no ports given, defaulting to 3000" >&2; PORTS=(3000); }
+
+# ---------------------------------------------------------------- helpers ---
+
+# true if something accepts TCP connections on 127.0.0.1:<port> (bash builtin)
+port_busy() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+cmdline_of() { tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null; }
+
+# ------------------------------------------- accurate PID resolution (1-3) ---
+
+resolve_lsof() {
+    command -v lsof >/dev/null 2>&1 \
+        && lsof -nP -t -i ":$1" -sTCP:LISTEN 2>/dev/null
+}
+
+resolve_fuser() {
+    command -v fuser >/dev/null 2>&1 && fuser "$1/tcp" 2>/dev/null
+}
+
+resolve_ss() {
+    command -v ss >/dev/null 2>&1 \
+        && ss -tlnpH "sport = :$1" 2>/dev/null \
+        | sed -n 's/.*pid=\([0-9]\{1,\}\).*/\1/p' | sort -un
+}
+
+# ------------------------------------- dev-server /proc scan fallback (4) ---
+#
+# Matches only known dev-server processes whose port (explicit flag, bare
+# number, or framework default) equals the requested one. Never matches this
+# script itself or its caller.
+
+heuristic_pids() {
+    local port=$1 proc pid base args
+    local flag_re="(^|[[:space:]])(-p|--port)(=|[[:space:]]+)${port}([^0-9]|$)"
+    local bare_re="(^|[^0-9])${port}([^0-9]|$)"
+
+    for proc in /proc/[0-9]*; do
+        pid=${proc#/proc/}
+        [[ $pid == "$$" || $pid == "$PPID" ]] && continue
+        base=$(cmdline_of "$pid") || continue
+        [[ -z $base || $base == *kill-port* ]] && continue
+        args=$base
+        base=${base%% *}
+
+        # a port is "explicit" if any standalone number in the port range
+        # (1024-65535) is present — version digits like "v15.3.4" don't count
+        local explicit=0 n
+        for n in $(grep -oE '[0-9]+' <<<"$args"); do
+            (( 1024 <= 10#$n && 10#$n <= 65535 )) && { explicit=1; break; }
+        done
+
+        case $base in
+            next-server|next|vite|webpack|webpack-dev-server)
+                # explicit -p/--port/<n> always wins
+                if [[ $args =~ $flag_re ]]; then
+                    echo "$pid"
+                elif (( ! explicit )); then
+                    # no port on the command line -> framework default
+                    case $base in
+                        vite) [[ $port == 5173 ]] && echo "$pid" ;;
+                        *)    [[ $port == 3000 ]] && echo "$pid" ;;
+                    esac
+                else
+                    # some number is present: match only if it is OUR port
+                    [[ $args =~ $bare_re ]] && echo "$pid"
+                fi
+                ;;
+            node|bun|bun-debug|tsx|ts-node|nodemon|deno|npm|npx|pnpm|yarn)
+                # runtime/package-manager wrapper: need a dev-server keyword
+                # AND an explicit port flag (defaults are unreliable here)
+                if [[ $args =~ (^|[^a-zA-Z])(next|vite|webpack)([^a-zA-Z]|$) ]] \
+                    && [[ $args =~ $flag_re ]]; then
+                    echo "$pid"
+                elif [[ ! $explicit && $args =~ (^|[^a-zA-Z])next([^a-zA-Z]|$) && $port == 3000 ]]; then
+                    # `bun --bun next dev` style: no port -> next default 3000
+                    echo "$pid"
+                fi
+                ;;
+        esac
+    done
+}
+
+resolve_pids() {
+    local pids
+    pids=$(resolve_lsof "$1")
+    [[ -z $pids ]] && pids=$(resolve_fuser "$1")
+    [[ -z $pids ]] && pids=$(resolve_ss "$1")
+    [[ -z $pids ]] && pids=$(heuristic_pids "$1")
+    [[ -z $pids ]] && return 1
+    echo "$pids" | sort -un
+}
+
+# ------------------------------------------------------------------ main ---
+
+alive_pids() {
+    local p out=()
+    for p in "$@"; do [[ -d /proc/$p ]] && out+=("$p"); done
+    echo "${out[@]-}"
+}
+
+RC=0
+
+for port in "${PORTS[@]}"; do
+    pids=$(resolve_pids "$port" 2>/dev/null || true)
+
+    if [[ -z ${pids// } ]]; then
+        if port_busy "$port"; then
+            err ":$port is busy but its process could not be identified"
+            err "  (on this proot host lsof/fuser/ss are blocked; the /proc scan"
+            err "   only knows dev-server processes). Kill it manually."
+            RC=1
+        else
+            echo ":$port already free"
+        fi
+        continue
+    fi
+
+    if ((LIST_ONLY)); then
+        echo ":$port — matched processes (not killing, --list):"
+        for pid in $pids; do
+            echo "  $pid  $(cmdline_of "$pid" | cut -c1-100)"
+        done
+        continue
+    fi
+
+    echo ":$port — killing $(echo $pids | tr '\n' ' ')"
+    if ((FORCE_KILL)); then
+        kill -KILL $pids 2>/dev/null
+    else
+        kill -TERM $pids 2>/dev/null
+        # give them up to 2s to exit, then escalate
+        for _ in {1..20}; do
+            pids=$(alive_pids $pids)
+            [[ -z ${pids// } ]] && break
+            sleep 0.1
+        done
+        [[ -n ${pids// } ]] && kill -KILL $pids 2>/dev/null
+    fi
+
+    sleep 0.2
+    if port_busy "$port"; then
+        err ":$port still busy after kill"
+        RC=1
+    else
+        echo ":$port freed"
+    fi
+done
+
+exit $RC

@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+#
+# fix-electron-apps — make Electron/Chromium desktop apps start on Android-proot
+# Linux (Nomone / Termux-style), where every process runs as root and the
+# Chromium SUID sandbox cannot work. Without the fix every Electron app dies
+# with:  FATAL: ... Running as root without --no-sandbox is not supported.
+#
+# What it does for every Electron app it finds:
+#   1. Renames the real binary  <app>  ->  <app>.bin
+#   2. Installs a wrapper at the original path that always launches it with
+#      --no-sandbox --disable-gpu --disable-dev-shm-usage "$@"
+#      (pass-through, so CLI args and .desktop Exec= lines keep working)
+#   3. Checks .desktop shortcuts: rewrites Exec= with the same flags when the
+#      shortcut points at something it could not wrap (e.g. an AppImage).
+#
+# Because the fix lives at the binary path, it survives apps rewriting their
+# own .desktop files and fixes both menu icons and terminal launches.
+#
+# Usage:
+#   fix-electron-apps             find + fix everything (idempotent, safe to re-run)
+#   fix-electron-apps -n          dry run, show what would change
+#   fix-electron-apps --restore   undo: put original binaries back
+#
+# Re-run it after any Electron app updates itself — the update replaces the
+# wrapper with a fresh unfixed binary.
+#
+# To try GPU acceleration for one app, edit its wrapper and remove --disable-gpu.
+
+FLAGS="--no-sandbox --disable-gpu --disable-dev-shm-usage"
+MARKER="FIXED-BY=fix-electron-apps"
+DRY_RUN=0
+
+# ---------------------------------------------------------------- helpers ---
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  \033[32m[ok]\033[0m      %s\n' "$*"; }
+fixd() { printf '  \033[32m[fixed]\033[0m  %s\n' "$*"; }
+warn() { printf '  \033[33m[skip]\033[0m   %s\n' "$*"; }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+is_elf()    { [ -f "$1" ] && [ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
+is_script() { head -c2 "$1" 2>/dev/null | grep -q '#!'; }
+is_fixed()  { grep -qs "^# $MARKER" "$1" 2>/dev/null; }
+
+# --------------------------------------------------- find electron app dirs -
+# Electron apps ship Chromium data files in their root dir; app.asar / app/
+# under resources/ distinguishes Electron from a plain Chromium install.
+search_roots() {
+    local r
+    for r in /opt /usr/lib /usr/local/lib /usr/libexec /usr/share \
+             /usr/local/share /app /snap /root/.local "$HOME/.local"; do
+        [ -d "$r" ] && printf '%s\n' "$r"
+    done
+    local h
+    for h in /home/*; do [ -d "$h" ] && printf '%s\n' "$h"; done
+}
+
+electron_dirs() {
+    search_roots | while read -r root; do
+        find "$root" -maxdepth 6 -name resources.pak 2>/dev/null
+    done \
+    | sed 's|/resources\.pak$||' \
+    | sort -u \
+    | while read -r d; do
+        { [ -e "$d/resources/app.asar" ] || [ -d "$d/resources/app" ] || \
+          compgen -G "$d/resources/*.asar" >/dev/null; } && printf '%s\n' "$d"
+      done
+}
+
+# --------------------------------------------- locate the main app binary ---
+# The main Electron binary is the big ELF in the app dir; helpers like
+# chrome_crashpad_handler are tiny and filtered out. A small launcher script X
+# sitting next to a big ELF X.bin counts as an (old) wrapper and wins, because
+# that is the path shortcuts and users actually invoke.
+main_binary() {
+    local dir=$1 f sz name lname base best="" bestscore=-1 score total
+    base=$(basename "$dir"); base=${base,,}
+    for f in "$dir"/*; do
+        [ -f "$f" ] && [ -x "$f" ] || continue
+        name=$(basename "$f"); lname=${name,,}
+        case "$lname" in *crashpad*|*sandbox*|*helper*|*.sh|*.so|*.so.*) continue ;; esac
+
+        if is_elf "$f"; then
+            sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+            [ "$sz" -ge 3000000 ] || continue
+            score=0
+        elif is_script "$f" && is_elf "${f}.bin"; then
+            sz=$(stat -c%s "${f}.bin" 2>/dev/null || echo 0)
+            [ "$sz" -ge 3000000 ] || continue
+            score=10                      # existing wrapper = canonical entry
+        else
+            continue
+        fi
+
+        if [ "$lname" = "$base" ] || [ "${lname%.bin}" = "$base" ]; then
+            score=$((score + 5))          # matches the app/dir name
+        fi
+        total=$((score * 1000000000 + sz))
+        if [ "$total" -gt "$bestscore" ]; then best=$f; bestscore=$total; fi
+    done
+    printf '%s' "$best"
+}
+
+# ----------------------------------------------------------------- fixers ---
+wrap_binary() {
+    local exe=$1 real="${1}.bin"
+
+    if is_fixed "$exe"; then
+        ok "already fixed: $exe"
+        return 0
+    fi
+
+    if ! is_elf "$exe" && ! { is_script "$exe" && is_elf "$real"; }; then
+        warn "not a wrappable binary: $exe"
+        return 1
+    fi
+
+    if [ "$DRY_RUN" = 1 ]; then
+        say "  [dry-run] would wrap: $exe  (real binary -> $real)"
+        return 0
+    fi
+
+    # Move the fresh ELF aside; overwrite a stale .bin left by an older fix.
+    is_elf "$exe" && mv -f "$exe" "$real"
+
+    cat > "$exe" <<EOF
+#!/bin/bash
+# $MARKER on $(date '+%Y-%m-%d %H:%M')
+# Chromium's sandbox cannot run as root inside proot/Android, so this app is
+# always launched unsandboxed with software rendering.
+# Remove --disable-gpu below to experiment with GPU acceleration.
+REAL="$real"
+exec "\$REAL" $FLAGS "\$@"
+EOF
+    chmod 755 "$exe"
+    fixd "$exe  ->  $real $FLAGS"
+}
+
+rewrite_desktop_exec() {
+    local file=$1 target exec_line placeholder newline
+    exec_line=$(awk -F= '/^Exec=/{print $2; exit}' "$file")
+    [ -n "$exec_line" ] || return 0
+    case "$exec_line" in *--no-sandbox*) return 0 ;; esac
+    target=${exec_line%% *}
+    [ -n "$target" ] || return 0
+    [ -e "$target" ] || { warn "$(basename "$file"): Exec target missing: $target"; return 0; }
+
+    if [ "$DRY_RUN" = 1 ]; then
+        say "  [dry-run] would add flags to Exec= in $(basename "$file")"
+        return 0
+    fi
+    placeholder=$(printf '%s' "$exec_line" | grep -o '%[UuFfDdNnvmk]' | head -1)
+    newline="Exec=$target $FLAGS"
+    [ -n "$placeholder" ] && newline="$newline $placeholder"
+    sed -i "s@^Exec=.*@$newline@" "$file"
+    fixd "$(basename "$file"): Exec= now: $newline"
+}
+
+fix_desktop_shortcuts() {
+    # Binaries handled by the wrapper make shortcuts work untouched; only
+    # shortcuts pointing at unwrapped things (AppImages, missed binaries)
+    # need an Exec= rewrite.
+    local file target rp handled=0
+    for file in /usr/share/applications/*.desktop \
+                /usr/local/share/applications/*.desktop \
+                "$HOME/.local/share/applications"/*.desktop \
+                /home/*/.local/share/applications/*.desktop; do
+        [ -f "$file" ] || continue
+        target=$(awk -F= '/^Exec=/{print $2; exit}' "$file")
+        target=${target%% *}
+        [ -n "$target" ] && [ -e "$target" ] || continue
+        rp=$(readlink -f "$target" 2>/dev/null)
+
+        if is_fixed "$rp"; then
+            ok "$(basename "$file") -> $target (wrapper, no edit needed)"
+            handled=1
+        elif [ -e "$(dirname "$rp")/resources.pak" ]; then
+            warn "$(basename "$file") points at an unfixed Electron binary: $target"
+            rewrite_desktop_exec "$file"
+            handled=1
+        elif head -c 100000 "$rp" 2>/dev/null | grep -qa 'AppImage'; then
+            hdr "Shortcut $(basename "$file") points at an AppImage:"
+            rewrite_desktop_exec "$file"
+            handled=1
+        fi
+    done
+    [ "$handled" = 0 ] && say "  (no AppImage-style shortcuts needed patching)"
+}
+
+restore_all() {
+    local dir exe real
+    for dir in $(electron_dirs); do
+        exe=$(main_binary "$dir")
+        [ -n "$exe" ] || continue
+        real="${exe}.bin"
+        if is_fixed "$exe" && is_elf "$real"; then
+            if [ "$DRY_RUN" = 1 ]; then
+                say "  [dry-run] would restore: $real -> $exe"
+            else
+                mv -f "$real" "$exe"
+                ok "restored $exe"
+            fi
+        fi
+    done
+    say "Done. Note: .desktop Exec= lines are left as-is on restore."
+}
+
+# ------------------------------------------------------------------- main ---
+case "${1:-}" in
+    -n|--dry-run) DRY_RUN=1 ;;
+    --restore)    say "Restoring original Electron binaries..."; restore_all; exit 0 ;;
+    "")           ;;
+    *)            say "Usage: fix-electron-apps [-n|--dry-run] [--restore]"; exit 1 ;;
+esac
+
+[ "$DRY_RUN" = 1 ] && say "=== DRY RUN (no changes will be made) ==="
+say "Scanning for Electron apps..."
+
+mapfile -t dirs < <(electron_dirs)
+if [ "${#dirs[@]}" -eq 0 ]; then
+    say "No Electron apps found."
+    exit 0
+fi
+
+fixed=0; skipped=0
+for dir in "${dirs[@]}"; do
+    exe=$(main_binary "$dir")
+    hdr "App: $(basename "$dir")  ($dir)"
+    if [ -z "$exe" ]; then
+        warn "no main binary found"
+        skipped=$((skipped + 1))
+        continue
+    fi
+    if wrap_binary "$exe"; then fixed=$((fixed + 1)); else skipped=$((skipped + 1)); fi
+done
+
+hdr "Checking desktop shortcuts..."
+fix_desktop_shortcuts
+
+hdr "Summary: $fixed app(s) OK/fixed, $skipped skipped."
+say "Re-run this script after any Electron app updates itself."

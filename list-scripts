@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+#
+# list-scripts — list user-made scripts with their descriptions.
+#
+# Scans the custom-script directories (only executables that start with
+# a #! shebang — i.e. scripts, not installed binaries) and prints each
+# one with the first meaningful comment line from its header.
+#
+# Usage:
+#   list-scripts             table: name + description
+#   list-scripts -p          print absolute paths instead
+#
+# Add a directory to scan:  DIRS array below (defaults: /usr/local/bin,
+# ~/.local/bin, ~/bin).
+
+DIRS=(/usr/local/bin "$HOME/.local/bin" "$HOME/bin")
+
+MODE=list
+case "${1:-}" in
+    "")           ;;
+    -p|--paths)   MODE=paths ;;
+    -h|--help)    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)            say() { printf '%s\n' "$*"; }; say "Usage: list-scripts [-p|--paths]"; exit 1 ;;
+esac
+
+say() { printf '%s\n' "$*"; }
+
+# first non-trivial comment line after the shebang, as one line
+script_desc() {
+    local f=$1 line
+    line=$(awk 'NR>1 && /^#[^!]/ { sub(/^#+ */, ""); sub(/[[:space:]]*#$/, "");
+                 sub(/^#+$/, ""); if (length($0) > 3) { print; exit } }' "$f")
+    printf '%s' "$line"
+}
+
+found=0
+declare -A seen
+for dir in "${DIRS[@]}"; do
+    [ -d "$dir" ] || continue
+    for f in "$dir"/*; do
+        [ -f "$f" ] && [ -x "$f" ] || continue
+        head -c2 "$f" 2>/dev/null | grep -q '#!' || continue
+        name=$(basename "$f")
+        [ -n "${seen[$name]:-}" ] && continue   # first dir wins
+        seen[$name]=1
+        found=$((found + 1))
+        if [ "$MODE" = paths ]; then
+            say "$f"
+        else
+            desc=$(script_desc "$f")
+            printf '  \033[1m%-22s\033[0m %s\n' "$name" "${desc:0:90}"
+        fi
+    done
+done
+
+if [ "$found" = 0 ]; then
+    say "No user scripts found in: ${DIRS[*]}"
+else
+    [ "$MODE" = list ] && say ""
+    say "$found script(s)"
+fi

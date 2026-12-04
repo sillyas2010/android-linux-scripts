@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+#
+# restore-dock-icons — keep Cursor and ZCode pinned in the Plank dock
+# (the on-screen sidebar).
+#
+# Why the icons vanish:
+#   Plank pins dock icons via ~/.config/plank/dock1/launchers/*.dockitem
+#   files, each pointing at a .desktop launcher. Reinstalling/updating a
+#   package (e.g. `apt upgrade cursor`) briefly removes
+#   /usr/share/applications/cursor.desktop while dpkg unpacks. Plank's
+#   file monitor sees the launcher vanish and silently deletes the
+#   matching .dockitem, so the icon disappears from the dock. ZCode
+#   survives only because its package is never reinstalled.
+#
+# What this script does (idempotent, safe to re-run):
+#   1. Keeps a stable copy of each app's .desktop in
+#      ~/.local/share/applications/. Same desktop-file-id as the system
+#      entry, so it shadows it without duplicate menu entries. dpkg never
+#      touches the home dir, so Plank never sees the launcher disappear
+#      and the dock item survives every reinstall.
+#   2. Recreates the Plank dockitems pointing at those stable copies.
+#      Plank watches its launchers dir, so the icon re-appears immediately,
+#      no restart needed.
+#   3. Sanity-checks that the icon referenced by each entry exists.
+#
+# Usage:
+#   restore-dock-icons          fix everything (idempotent)
+#   restore-dock-icons -n       dry run, show what would change
+#
+# Run together with fix-electron-apps after any Electron app update.
+
+DRY_RUN=0
+LAUNCHERS="$HOME/.config/plank/dock1/launchers"
+USER_APPS="$HOME/.local/share/applications"
+APPS=(cursor zcode)
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  \033[32m[ok]\033[0m      %s\n' "$*"; }
+fixd() { printf '  \033[32m[fixed]\033[0m  %s\n' "$*"; }
+warn() { printf '  \033[33m[skip]\033[0m   %s\n' "$*"; }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+case "${1:-}" in
+    -n|--dry-run) DRY_RUN=1; say "=== DRY RUN (no changes will be made) ===" ;;
+    "")           ;;
+    *)            say "Usage: restore-dock-icons [-n|--dry-run]"; exit 1 ;;
+esac
+
+find_icon_file() {
+    local icon=$1 f
+    for f in "/usr/share/pixmaps/$icon.png" "/usr/share/pixmaps/$icon.svg" \
+             "/usr/share/pixmaps/$icon.xpm" /usr/share/icons/*/*/apps/"$icon".*; do
+        [ -e "$f" ] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+# Some apps' StartupWMClass doesn't match the real WM_CLASS their window
+# uses (match is case-sensitive), so Plank shows the running window as a
+# second transient icon next to the pinned one. Normalize in the user copy
+# only; the system file is left untouched. Check real classes: wmctrl -lx
+normalize_wmclass() {
+    case "$1" in
+        zcode) sed 's/^StartupWMClass=ZCode$/StartupWMClass=zcode/' ;;
+        *)     cat ;;
+    esac
+}
+
+for app in "${APPS[@]}"; do
+    hdr "App: $app"
+    sys_desktop="/usr/share/applications/$app.desktop"
+    user_desktop="$USER_APPS/$app.desktop"
+    dockitem="$LAUNCHERS/$app.dockitem"
+
+    # 1. stable user copy of the .desktop (shadows the system entry)
+    if [ -f "$sys_desktop" ]; then
+        desired=$(normalize_wmclass "$app" < "$sys_desktop")
+        if [ -f "$user_desktop" ] && [ "$(cat "$user_desktop")" = "$desired" ]; then
+            ok "user copy current: $user_desktop"
+        elif [ "$DRY_RUN" = 1 ]; then
+            say "  [dry-run] would write $user_desktop (from $sys_desktop)"
+        else
+            mkdir -p "$USER_APPS"
+            printf '%s' "$desired" > "$user_desktop"
+            fixd "user copy written: $user_desktop"
+        fi
+    elif [ -f "$user_desktop" ]; then
+        warn "$sys_desktop missing (update in progress?) — keeping user copy"
+    else
+        warn "$sys_desktop missing — cannot create launcher"
+        continue
+    fi
+
+    # 2. Plank dockitem pointing at the stable copy
+    wanted="file://$user_desktop"
+    if [ -f "$dockitem" ] && grep -qs "^Launcher=$wanted$" "$dockitem"; then
+        ok "dock item: $dockitem"
+    elif [ "$DRY_RUN" = 1 ]; then
+        say "  [dry-run] would write $dockitem (Launcher=$wanted)"
+    else
+        mkdir -p "$LAUNCHERS"
+        printf '[PlankDockItemPreferences]\nLauncher=%s\n' "$wanted" > "$dockitem"
+        fixd "dock item: $dockitem -> $wanted"
+    fi
+
+    # 3. icon sanity check
+    icon=$(awk -F= '/^Icon=/{print $2; exit}' "$user_desktop")
+    if [ -z "$icon" ]; then
+        warn "no Icon= in $app.desktop"
+    elif iconfile=$(find_icon_file "$icon"); then
+        ok "icon '$icon' resolves: $iconfile"
+    else
+        warn "icon '$icon' not found in pixmaps/hicolor — dock will show a blank"
+    fi
+done
+
+say ""
+say "Done. Plank picks up launchers live; if an icon did not appear,"
+say "restart the dock:  killall plank && nohup plank >/dev/null 2>&1 &"
