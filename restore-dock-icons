@@ -61,10 +61,41 @@ find_icon_file() {
 # only; the system file is left untouched. Check real classes: wmctrl -lx
 normalize_wmclass() {
     case "$1" in
-        zcode) sed 's/^StartupWMClass=ZCode$/StartupWMClass=zcode/' ;;
-        *)     cat ;;
+        zcode)  sed 's/^StartupWMClass=ZCode$/StartupWMClass=zcode/' ;;
+        cursor) sed 's/^StartupWMClass=Cursor$/StartupWMClass=cursor/' ;;
+        *)      cat ;;
     esac
 }
+
+# Bamf (Plank's window matcher) resolves running Cursor windows to
+# cursor-url-handler.desktop — same binary, sorts before cursor.desktop,
+# no StartupWMClass of its own — instead of the pinned cursor.desktop.
+# Plank then shows the running windows as a second, transient dock icon.
+# Giving the url-handler a distinct StartupWMClass removes it from
+# WM-class matching, so windows resolve to the pinned entry again.
+# dpkg restores this file on every Cursor update, hence the re-run.
+fix_url_handler() {
+    local f=/usr/share/applications/cursor-url-handler.desktop
+    if [ ! -f "$f" ]; then
+        return 0
+    fi
+    if grep -qs "^StartupWMClass=" "$f"; then
+        ok "url-handler already patched: $f"
+        return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+        say "  [dry-run] would add StartupWMClass=cursor-url-handler to $f"
+        return 0
+    fi
+    sed -i 's/^Type=Application$/Type=Application\nStartupWMClass=cursor-url-handler/' "$f"
+    fixd "url-handler patched: $f (stops bamf matching Cursor windows to it)"
+    # bamfdaemon caches desktop-file resolution; restart it so running
+    # windows re-resolve immediately (plank reconnects automatically)
+    pkill -f '^/usr/libexec/bamf/bamfdaemon$' 2>/dev/null && \
+        ok "bamfdaemon restarted"
+}
+
+fix_url_handler
 
 for app in "${APPS[@]}"; do
     hdr "App: $app"
