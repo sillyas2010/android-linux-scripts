@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+#
+# update-zcode — install/update the ZCode desktop app and re-apply the
+# Android-proot fixes that every reinstall undoes.
+#
+# Unlike Cursor, ZCode ships as a plain .deb with no public apt repo. Its
+# built-in updater points at a local feed (http://localhost:8081) that is
+# only alive when the host serves it. This script therefore supports:
+#
+#   1. Explicit install:   update-zcode <path-or-URL-to-.deb>
+#   2. Local feed probe:   update-zcode            (no feed -> guidance)
+#
+# After every install it re-runs fix-electron-apps (the fresh package
+# replaces the --no-sandbox wrapper with an unfixed binary) and
+# restore-dock-icons (Plank drops the dock icon when zcode.desktop
+# briefly disappears during unpack).
+#
+# Usage:
+#   update-zcode                     show versions; try the local update feed
+#   update-zcode <file-or-URL.deb>   install that .deb + re-apply fixes
+#   update-zcode --check             show installed version only
+#   update-zcode -n|--dry-run <deb>  show what would be done, install nothing
+
+set -o pipefail
+
+PKG=zcode
+FEED_URL=http://localhost:8081        # electron-updater 'generic' feed from app-update.yml
+
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '  \033[32m[ok]\033[0m      %s\n' "$*"; }
+warn() { printf '  \033[33m[warn]\033[0m    %s\n' "$*"; }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+
+installed=$(dpkg-query -W -f='${Version}' "$PKG" 2>/dev/null)
+if [ -z "$installed" ]; then
+    installed="(not installed)"
+fi
+
+case "${1:-}" in
+    --check)   say "installed: $installed"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    -n|--dry-run) DRY_RUN=1; TARGET=${2:-}; [ -n "$TARGET" ] || { say "Usage: update-zcode -n <file-or-URL.deb>"; exit 2; } ;;
+    "")        TARGET="" ;;
+    *)         TARGET=$1 ;;
+esac
+
+hdr "ZCode versions"
+say "  installed:  $installed"
+
+# ------------------------------------------------ explicit .deb given ---
+if [ -n "${TARGET:-}" ]; then
+    tmpdir=$(mktemp -d /tmp/zcode-update.XXXXXX)
+    trap 'rm -rf "$tmpdir"' EXIT
+
+    case "$TARGET" in
+        http://*|https://*)
+            deb="$tmpdir/$(basename "${TARGET%%\?*}")"
+            hdr "Downloading ${TARGET}"
+            if [ "${DRY_RUN:-0}" = 1 ]; then
+                say "  [dry-run] would download to $deb"
+            else
+                if ! curl -fSL --retry 3 -o "$deb" "$TARGET"; then
+                    warn "download failed"
+                    exit 1
+                fi
+                ok "downloaded: $deb ($(du -h "$deb" | cut -f1))"
+            fi
+            ;;
+        *)  deb=$TARGET ;;
+    esac
+
+    [ -f "$deb" ] || { warn "not a file: $deb"; exit 2; }
+    newver=$(dpkg-deb -f "$deb" Version 2>/dev/null) || { warn "not a valid .deb"; exit 2; }
+    hdr "Installing $PKG $newver"
+    say "  from: $deb"
+
+    if [ "${DRY_RUN:-0}" = 1 ]; then
+        say "  [dry-run] would install with apt-get"
+        say "  [dry-run] would re-run fix-electron-apps and restore-dock-icons"
+        exit 0
+    fi
+    say "  from: $deb"
+
+    running=$(pgrep -f '/opt/ZCode/zcode\.bin' || true)
+    [ -n "$running" ] && warn "ZCode is running (pid $running) — restart it after the update"
+
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$deb"; then
+        warn "install failed — see output above"
+        exit 1
+    fi
+    ok "installed: $(dpkg-query -W -f='${Version}' "$PKG")"
+else
+    # ------------------------------------------------- local feed probe ---
+    hdr "Probing local update feed ($FEED_URL)..."
+    feed=$(curl -fsSL --max-time 5 "$FEED_URL/latest-linux.yml" 2>/dev/null) || feed=""
+    if [ -z "$feed" ]; then
+        warn "no local update feed — ZCode updates arrive as a .deb you provide"
+        say "
+Install one with:
+  update-zcode /path/to/zcode_<version>_arm64.deb
+  update-zcode https://example.com/zcode_<version>_arm64.deb
+
+The script installs it and automatically re-applies the proot fixes
+(sandbox wrapper + dock icon)."
+        exit 0
+    fi
+
+    feedver=$(awk '/^version:/{print $2; exit}' <<< "$feed")
+    feedpath=$(awk '/^path:/{print $2; exit}' <<< "$feed")
+    say "  feed:       $feedver"
+    if [ -z "$feedver" ] || [ -z "$feedpath" ]; then
+        warn "feed missing version/path fields"
+        exit 1
+    fi
+    if ! dpkg --compare-versions "$feedver" gt "${installed#(not installed)}" 2>/dev/null; then
+        ok "already up to date (feed has $feedver)"
+        exit 0
+    fi
+
+    hdr "Downloading $feedver from feed..."
+    tmpdir=$(mktemp -d /tmp/zcode-update.XXXXXX)
+    trap 'rm -rf "$tmpdir"' EXIT
+    deb="$tmpdir/$(basename "$feedpath")"
+    if ! curl -fSL --retry 3 -o "$deb" "$FEED_URL/$feedpath"; then
+        warn "download failed"
+        exit 1
+    fi
+    ok "downloaded: $deb ($(du -h "$deb" | cut -f1))"
+
+    # verify sha512 when the feed provides one (electron-updater format)
+    wantsha=$(awk '/^sha512:/{print $2; exit}' <<< "$feed")
+    if [ -n "$wantsha" ]; then
+        gotsha=$(sha512sum "$deb" | awk '{print $1}')
+        if [ "$gotsha" = "$wantsha" ]; then
+            ok "sha512 verified"
+        else
+            warn "sha512 MISMATCH — aborting"
+            exit 1
+        fi
+    fi
+
+    hdr "Installing $PKG $feedver"
+    running=$(pgrep -f '/opt/ZCode/zcode\.bin' || true)
+    [ -n "$running" ] && warn "ZCode is running (pid $running) — restart it after the update"
+    if ! DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$deb"; then
+        warn "install failed — see output above"
+        exit 1
+    fi
+    ok "installed: $(dpkg-query -W -f='${Version}' "$PKG")"
+fi
+
+hdr "Re-applying proot fixes..."
+fix-electron-apps || warn "fix-electron-apps returned an error"
+restore-dock-icons || warn "restore-dock-icons returned an error"
+
+hdr "Done"
+say "Restart ZCode to run the new version."

@@ -15,6 +15,7 @@ Plank as the dock and X11.
 | `fix-electron-apps` | Make Electron apps (Cursor, ZCode, …) start at all: wraps their binary with `--no-sandbox --disable-gpu --disable-dev-shm-usage` and fixes `.desktop` shortcuts |
 | `restore-dock-icons`| Re-pin Cursor and ZCode in the Plank dock and keep the icons from vanishing again |
 | `update-cursor`     | Update Cursor via apt and automatically re-apply both fixes above          |
+| `update-zcode`      | Install/update the ZCode desktop app from a provided .deb and re-apply the fixes |
 | `list-scripts`      | List your custom scripts with the first line of their header comment       |
 | `kill-port`         | Free a TCP port by killing the process listening on it (proot-safe fallback) |
 
@@ -78,6 +79,25 @@ update-cursor --check    # show installed vs available version only
 Note: this environment's `apt-get update` may exit non-zero because of
 unrelated broken third-party repos — `update-cursor` warns and falls back to
 the cached index.
+
+### Updating ZCode
+
+ZCode ships as a plain `.deb` with no public apt repo, and its built-in
+updater points at a local feed (`http://localhost:8081`) that only exists
+when the host serves it. `update-zcode` installs whatever `.deb` you point
+it at and automatically re-applies the proot fixes afterwards:
+
+```bash
+update-zcode /path/to/zcode_<version>_arm64.deb          # from a local file
+update-zcode https://example.com/zcode_..._arm64.deb     # or download it
+update-zcode                          # probe the local feed, else guidance
+update-zcode --check                  # show installed version
+update-zcode -n <file.deb>            # dry run
+```
+
+When the local feed is alive it also handles the whole flow unattended:
+fetches `latest-linux.yml`, verifies the package's sha512, downloads,
+installs and re-applies the fixes.
 
 ### Freeing a port, proot-safe
 
